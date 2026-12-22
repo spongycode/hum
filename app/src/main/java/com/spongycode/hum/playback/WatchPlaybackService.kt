@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
@@ -23,6 +24,7 @@ import com.spongycode.hum.R
 import com.spongycode.hum.data.OkHttpDownloader
 import com.spongycode.hum.data.Track
 import com.spongycode.hum.data.WatchMusicRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -89,12 +91,44 @@ class WatchPlaybackService : MediaSessionService(), PlaybackActions {
             }
         setMediaNotificationProvider(notificationProvider)
 
-        mediaSession = MediaSession.Builder(this, player)
+        val sessionPlayer = object : ForwardingPlayer(player) {
+            override fun hasNextMediaItem(): Boolean =
+                queueIndex + 1 in queue.indices || PlayerBridge.state.value.suggestions.isNotEmpty()
+
+            override fun hasPreviousMediaItem(): Boolean =
+                queueIndex > 0 || player.currentPosition > PlayerBridge.SKIP_PREV_THRESHOLD_MS
+
+            override fun getAvailableCommands(): Player.Commands =
+                super.getAvailableCommands()
+                    .buildUpon()
+                    .add(Player.COMMAND_SEEK_TO_NEXT)
+                    .add(Player.COMMAND_SEEK_TO_PREVIOUS)
+                    .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+                    .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+                    .build()
+
+            override fun seekToNext() {
+                skipNext()
+            }
+
+            override fun seekToNextMediaItem() {
+                skipNext()
+            }
+
+            override fun seekToPrevious() {
+                skipPrev()
+            }
+
+            override fun seekToPreviousMediaItem() {
+                skipPrev()
+            }
+        }
+
+        mediaSession = MediaSession.Builder(this, sessionPlayer)
             .setSessionActivity(sessionActivity)
             .build()
 
         PlayerBridge.attach(this)
-        startProgressLoop()
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
@@ -140,6 +174,12 @@ class WatchPlaybackService : MediaSessionService(), PlaybackActions {
         if (queueIndex !in queue.indices) return
         if (player.isPlaying || player.playWhenReady) {
             player.pause()
+        } else if (player.playerError != null ||
+            (player.playbackState == Player.STATE_IDLE &&
+                resolveJob?.isActive != true &&
+                errorRetryJob?.isActive != true)
+        ) {
+            loadCurrentTrack(resetRetries = true)
         } else {
             player.play()
         }
@@ -158,7 +198,7 @@ class WatchPlaybackService : MediaSessionService(), PlaybackActions {
     }
 
     override fun skipPrev() {
-        if (player.currentPosition > 4_000L) {
+        if (player.currentPosition > PlayerBridge.SKIP_PREV_THRESHOLD_MS) {
             player.seekTo(0L)
         } else if (queueIndex - 1 in queue.indices) {
             queueIndex -= 1
@@ -224,6 +264,8 @@ class WatchPlaybackService : MediaSessionService(), PlaybackActions {
                 player.setMediaItem(mediaItem)
                 player.prepare()
                 player.play()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 PlayerBridge.update {
                     it.copy(isLoading = false, error = e.message ?: "Failed to load audio")
@@ -253,52 +295,69 @@ class WatchPlaybackService : MediaSessionService(), PlaybackActions {
         }
     }
 
+    private fun syncProgressNow() {
+        if (queueIndex !in queue.indices) return
+        val duration = player.duration.takeIf { it > 0L }
+            ?: queue[queueIndex].durationMs
+        PlayerBridge.update {
+            it.copy(
+                positionMs = player.currentPosition.coerceAtLeast(0L),
+                durationMs = duration,
+                isPlaying = player.isPlaying,
+                isLoading = resolveJob?.isActive == true ||
+                    errorRetryJob?.isActive == true ||
+                    player.playbackState == Player.STATE_BUFFERING,
+            )
+        }
+    }
+
     private fun startProgressLoop() {
-        progressJob?.cancel()
+        if (progressJob?.isActive == true) return
         progressJob = scope.launch {
             while (isActive) {
-                delay(500L)
-                if (queueIndex in queue.indices) {
-                    val duration = player.duration.takeIf { it > 0L }
-                        ?: queue[queueIndex].durationMs
-                    PlayerBridge.update {
-                        it.copy(
-                            positionMs = player.currentPosition.coerceAtLeast(0L),
-                            durationMs = duration,
-                            isPlaying = player.isPlaying,
-                            isLoading = resolveJob?.isActive == true ||
-                                errorRetryJob?.isActive == true ||
-                                player.playbackState == Player.STATE_BUFFERING,
-                        )
-                    }
+                syncProgressNow()
+                if (!player.isPlaying && player.playbackState != Player.STATE_BUFFERING) {
+                    break
                 }
+                delay(500L)
             }
         }
+    }
+
+    private fun stopProgressLoop() {
+        progressJob?.cancel()
+        progressJob = null
+        syncProgressNow()
     }
 
     private val listener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
             when (playbackState) {
+                Player.STATE_BUFFERING -> startProgressLoop()
                 Player.STATE_READY -> {
                     errorRetryCount = 0
                     PlayerBridge.update { it.copy(isLoading = false, error = null) }
+                    if (player.isPlaying) startProgressLoop() else stopProgressLoop()
                 }
                 Player.STATE_ENDED -> {
-                    if (queueIndex + 1 in queue.indices) {
+                    stopProgressLoop()
+                    if (PlayerBridge.state.value.hasNext) {
                         skipNext()
                     } else {
                         PlayerBridge.update { it.copy(isPlaying = false, positionMs = 0L) }
                     }
                 }
-                else -> Unit
+                Player.STATE_IDLE -> stopProgressLoop()
             }
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             PlayerBridge.update { it.copy(isPlaying = isPlaying) }
+            if (isPlaying) startProgressLoop() else stopProgressLoop()
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            stopProgressLoop()
             val current = queue.getOrNull(queueIndex)
             if (current != null) {
                 WatchMusicRepository.invalidate(current.videoId)

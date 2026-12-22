@@ -26,7 +26,7 @@ class VoiceSearchController(
             return
         }
         onErrorMessage(null)
-        stopListening()
+        destroyRecognizer()
 
         val sr = SpeechRecognizer.createSpeechRecognizer(appContext).also {
             it.setRecognitionListener(listener)
@@ -44,22 +44,28 @@ class VoiceSearchController(
         }
         onListeningChanged(true)
         runCatching { sr.startListening(intent) }.onFailure {
+            destroyRecognizer()
             onListeningChanged(false)
             onErrorMessage("Mic busy — try again")
         }
     }
 
     fun stopListening() {
-        runCatching {
-            recognizer?.stopListening()
-            recognizer?.cancel()
-            recognizer?.destroy()
-        }
-        recognizer = null
+        destroyRecognizer()
         onListeningChanged(false)
     }
 
     fun release() = stopListening()
+
+    private fun destroyRecognizer() {
+        val current = recognizer ?: return
+        recognizer = null
+        runCatching {
+            current.stopListening()
+            current.cancel()
+            current.destroy()
+        }
+    }
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) = onListeningChanged(true)
@@ -69,6 +75,7 @@ class VoiceSearchController(
         override fun onEndOfSpeech() = onListeningChanged(false)
 
         override fun onError(error: Int) {
+            destroyRecognizer()
             onListeningChanged(false)
             val msg = when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH,
@@ -84,6 +91,7 @@ class VoiceSearchController(
         }
 
         override fun onResults(results: Bundle?) {
+            destroyRecognizer()
             onListeningChanged(false)
             val text = results
                 ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)

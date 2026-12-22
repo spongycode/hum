@@ -28,7 +28,7 @@ private data class ResolvedStream(
     val expiresAtMs: Long,
 )
 
-private class BoundedLruCache<K, V>(private val maxEntries: Int) {
+internal class BoundedLruCache<K, V>(private val maxEntries: Int) {
     private val map = object : LinkedHashMap<K, V>(maxEntries, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>): Boolean =
             size > maxEntries
@@ -53,6 +53,7 @@ object WatchMusicRepository {
     private val PREFERRED_ITAGS = listOf(140, 251, 250, 139, 249)
     private val TOPIC_SUFFIX_REGEX = Regex("\\s*-\\s*Topic$", RegexOption.IGNORE_CASE)
     private const val STREAM_CACHE_TTL_MS = 30 * 60 * 1000L
+    private const val STREAM_EXPIRY_BUFFER_MS = 60 * 1000L
     private const val MAX_STREAM_CACHE_ENTRIES = 40
     private const val MAX_SUGGESTIONS_CACHE_ENTRIES = 30
     private const val SUGGESTION_MIN_DURATION_SEC = 35L
@@ -113,7 +114,7 @@ object WatchMusicRepository {
             videoId,
             ResolvedStream(
                 streamUrl = selected.content,
-                expiresAtMs = now + STREAM_CACHE_TTL_MS,
+                expiresAtMs = parseStreamExpiryMs(selected.content, now),
             ),
         )
         selected.content
@@ -192,7 +193,7 @@ object WatchMusicRepository {
         )
     }
 
-    private fun selectBestProgressiveAudio(streams: List<AudioStream>): AudioStream? {
+    internal fun selectBestProgressiveAudio(streams: List<AudioStream>): AudioStream? {
         val progressive = streams.filter {
             it.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP && it.content.startsWith("http")
         }
@@ -203,21 +204,32 @@ object WatchMusicRepository {
         return progressive.maxByOrNull { it.averageBitrate }
     }
 
-    private fun extractVideoId(url: String?): String? {
+    internal fun parseStreamExpiryMs(url: String, nowMs: Long): Long {
+        val fallback = nowMs + STREAM_CACHE_TTL_MS
+        val rawExpire = extractQueryParam(url, "expire")?.toLongOrNull() ?: return fallback
+        val expireMs = rawExpire * 1000L - STREAM_EXPIRY_BUFFER_MS
+        return expireMs.coerceAtMost(fallback)
+    }
+
+    internal fun extractVideoId(url: String?): String? {
         if (url.isNullOrBlank()) return null
         val uri = runCatching { URI(url) }.getOrNull() ?: return null
-        val query = uri.rawQuery
-        if (!query.isNullOrBlank()) {
-            for (pair in query.split('&')) {
-                val eqIdx = pair.indexOf('=')
-                if (eqIdx > 0 && pair.substring(0, eqIdx) == "v") {
-                    val value = pair.substring(eqIdx + 1).trim()
-                    if (value.isNotEmpty()) return value
-                }
-            }
-        }
+        extractQueryParam(url, "v")?.let { return it }
         val host = uri.host.orEmpty()
         val segments = uri.path.orEmpty().split('/').filter { it.isNotEmpty() }
         return if (host.contains("youtu.be") && segments.isNotEmpty()) segments.last() else null
+    }
+
+    private fun extractQueryParam(url: String, name: String): String? {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        val query = uri.rawQuery ?: return null
+        for (pair in query.split('&')) {
+            val eqIdx = pair.indexOf('=')
+            if (eqIdx > 0 && pair.substring(0, eqIdx) == name) {
+                val value = pair.substring(eqIdx + 1).trim()
+                if (value.isNotEmpty()) return value
+            }
+        }
+        return null
     }
 }

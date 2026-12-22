@@ -33,45 +33,68 @@ interface PlaybackActions {
 }
 
 object PlayerBridge {
+    const val SKIP_PREV_THRESHOLD_MS = 4_000L
+
     private val _state = MutableStateFlow(PlayerUiState())
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
 
+    private val lock = Any()
+
     @Volatile
     private var actions: PlaybackActions? = null
+    private var pendingAction: ((PlaybackActions) -> Unit)? = null
 
     fun attach(playbackActions: PlaybackActions) {
-        actions = playbackActions
+        val toRun: ((PlaybackActions) -> Unit)?
+        synchronized(lock) {
+            actions = playbackActions
+            toRun = pendingAction
+            pendingAction = null
+        }
+        toRun?.invoke(playbackActions)
     }
 
     fun detach(playbackActions: PlaybackActions) {
-        if (actions === playbackActions) actions = null
+        synchronized(lock) {
+            if (actions === playbackActions) actions = null
+        }
     }
 
     fun update(transform: (PlayerUiState) -> PlayerUiState) {
         _state.update(transform)
     }
 
+    private fun dispatch(command: (PlaybackActions) -> Unit) {
+        val target = synchronized(lock) {
+            actions ?: run {
+                pendingAction = command
+                return
+            }
+        }
+        command(target)
+    }
+
     fun playQueue(tracks: List<Track>, startIndex: Int) {
-        actions?.playQueue(tracks, startIndex)
+        dispatch { it.playQueue(tracks, startIndex) }
     }
 
     fun togglePlayPause() {
-        actions?.togglePlayPause()
+        dispatch { it.togglePlayPause() }
     }
 
     fun skipNext() {
-        actions?.skipNext()
+        dispatch { it.skipNext() }
     }
 
     fun skipPrev() {
-        actions?.skipPrev()
+        dispatch { it.skipPrev() }
     }
 
     fun seekTo(positionMs: Long) {
-        actions?.seekTo(positionMs)
+        dispatch { it.seekTo(positionMs) }
     }
 
     fun seekBy(deltaMs: Long) {
-        actions?.seekBy(deltaMs)
+        dispatch { it.seekBy(deltaMs) }
     }
 }
